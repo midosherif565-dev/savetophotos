@@ -1,0 +1,142 @@
+name: SaveToPhotos macOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+# No concurrency group on purpose. With one, a single leg that never receives a
+# runner keeps the whole run "in progress" and every later push sits pending
+# behind it - which looks exactly like "the macOS workflow did not run". Each
+# push now gets its own independent draw, and nothing cancels anything.
+
+jobs:
+  build:
+    # Four independent draws for a macOS runner instead of one. A leg that never
+    # gets a machine costs nothing, and the first leg to finish produces the IPA.
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only labels GitHub actually hosts. `xcode-27` is not a runner label:
+        # that leg queues forever and wedges the run behind it.
+        os: [macos-26, macos-15, macos-26-intel, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          brew install xcodegen
+
+      - name: Python runtime for iOS
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/python-ios.tar.gz https://github.com/beeware/Python-Apple-support/releases/download/3.13-b20/Python-3.13-iOS-support.b20.tar.gz
+          rm -rf /tmp/python-ios && mkdir -p /tmp/python-ios
+          tar -xzf /tmp/python-ios.tar.gz -C /tmp/python-ios
+          test -d /tmp/python-ios/Python.xcframework
+          test -f /tmp/python-ios/Python.xcframework/build/utils.sh
+          # The whole xcframework, not a guessed slice: Xcode picks the slice, and
+          # a wildcard match here once selected the simulator slice for a device build.
+          rm -rf SaveToPhotos/Vendor/Python.xcframework
+          cp -R /tmp/python-ios/Python.xcframework SaveToPhotos/Vendor/Python.xcframework
+          echo "device framework: $(ls -d SaveToPhotos/Vendor/Python.xcframework/ios-arm64/Python.framework)"
+          echo "stdlib: $(du -sh SaveToPhotos/Vendor/Python.xcframework/lib/python3.13 | cut -f1)"
+          echo "lib-dynload: $(ls -1 SaveToPhotos/Vendor/Python.xcframework/ios-arm64/lib-arm64/python3.13/lib-dynload | wc -l) modules"
+          test -f SaveToPhotos/Vendor/Python.xcframework/lib/python3.13/os.py
+          test -d SaveToPhotos/Vendor/Python.xcframework/ios-arm64/lib-arm64/python3.13/lib-dynload
+          test -f SaveToPhotos/Vendor/Python.xcframework/build/iOS-dylib-Info-template.plist || { echo "the dylib Info template name changed"; ls SaveToPhotos/Vendor/Python.xcframework/build; exit 1; }
+          ls SaveToPhotos/Vendor/Python.xcframework/ios-arm64/lib-arm64/python3.13/_sysconfigdata__ios_*.py > /dev/null
+
+      - name: Downloader packages
+        run: |
+          set -euo pipefail
+          # [default] brings certifi and requests: iOS has no system trust store,
+          # so TLS depends on them being installed on purpose.
+          # Pure-Python dependencies only: the runner's pip would otherwise bake
+          # macOS Mach-O wheels into an iOS app. No [default] extra.
+          python3 -m pip install --quiet --target SaveToPhotos/Vendor/python-site --no-compile --upgrade \
+            --platform any --python-version 3.13 --implementation py --abi none --only-binary=:all: \
+            "yt-dlp==2026.12.12" "yt-dlp-ejs==0.9.0" "gallery-dl==1.32.23" \
+            certifi mutagen requests urllib3
+          test -d SaveToPhotos/Vendor/python-site/certifi
+          if find SaveToPhotos/Vendor/python-site \( -name "*.so" -o -name "*.dylib" \) | grep -q .; then
+            echo "site-packages contains compiled binaries:"; find SaveToPhotos/Vendor/python-site \( -name "*.so" -o -name "*.dylib" \) | head; exit 1
+          fi
+          git clone --depth 1 --branch v0.1.1 https://github.com/grqz/yt-dlp-apple-webkit-jsi /tmp/jsi
+          if [ -d /tmp/jsi/yt_dlp_plugins ]; then
+            cp -R /tmp/jsi/yt_dlp_plugins SaveToPhotos/Vendor/python-site/
+          else
+            cp -R /tmp/jsi/. SaveToPhotos/Vendor/python-site/
+          fi
+          rm -f SaveToPhotos/Vendor/python-site/PLACEHOLDER.txt
+          du -sh SaveToPhotos/Vendor/python-site
+
+      - name: Generate Xcode project
+        run: cd SaveToPhotos && xcodegen generate
+
+      - name: Tests - no IPA unless these pass
+        run: |
+          set -euo pipefail
+          cd SaveToPhotos
+          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for v in d.values() for x in v if x["name"].startswith("iPhone")))')
+          echo "simulator: $UDID"
+          xcodebuild test -project SaveToPhotos.xcodeproj -scheme SaveToPhotos -destination "id=$UDID" | tee "$GITHUB_WORKSPACE/test.log"
+
+      - name: Build for device
+        run: |
+          set -euo pipefail
+          cd SaveToPhotos
+          # The Intel legs must still produce an arm64 binary for an iOS 27 phone.
+          xcodebuild build -project SaveToPhotos.xcodeproj -scheme SaveToPhotos -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            -derivedDataPath build | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Verify the app really contains a working Python
+        run: |
+          set -euo pipefail
+          APP="SaveToPhotos/build/Build/Products/Release-iphoneos/SaveToPhotos.app"
+          test -f "$APP/Frameworks/Python.framework/Python" || { echo "Python.framework missing from the app"; exit 1; }
+          test -f "$APP/Frameworks/_ssl.framework/_ssl" || { echo "_ssl.framework missing"; exit 1; }
+          test -f "$APP/Frameworks/_ctypes.framework/_ctypes" || { echo "_ctypes.framework missing"; exit 1; }
+          LIBDIR=$(ls -1 "$APP/python/lib" | grep -E '^python3\.[0-9]+$' | head -1)
+          test -n "$LIBDIR" || { echo "no python3.x stdlib in the app"; ls "$APP/python/lib"; exit 1; }
+          test -f "$APP/python/lib/$LIBDIR/encodings/__init__.py" || { echo "stdlib missing from the app"; exit 1; }
+          SSL_FWORK=$(find "$APP/python" -name "_ssl*.fwork" | head -1)
+          test -n "$SSL_FWORK" || { echo "lib-dynload has no _ssl placeholder"; exit 1; }
+          test -f "$APP/$(cat "$SSL_FWORK")" || { echo "$SSL_FWORK points at a missing binary"; exit 1; }
+          test -d "$APP/python/lib/$LIBDIR/site-packages/yt_dlp" || { echo "yt-dlp missing from site-packages"; exit 1; }
+          if find "$APP/python" -name "*.so" | grep -q .; then echo "unconverted .so left in the app"; find "$APP/python" -name "*.so" | head; exit 1; fi
+          otool -l "$APP/SaveToPhotos" | grep -q "@executable_path/Frameworks" || { echo "no @executable_path/Frameworks rpath in the app binary"; exit 1; }
+          echo "python inside the app: $(du -sh "$APP/python" | cut -f1), $(ls -1 "$APP/Frameworks" | wc -l) frameworks"
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="SaveToPhotos/build/Build/Products/Release-iphoneos/SaveToPhotos.app"
+          test -d "$APP"
+          rm -rf /tmp/Payload && mkdir -p /tmp/Payload
+          cp -R "$APP" /tmp/Payload/
+          ( cd /tmp && rm -f SaveToPhotos.ipa && zip -qry SaveToPhotos.ipa Payload )
+          cp /tmp/SaveToPhotos.ipa "$GITHUB_WORKSPACE/SaveToPhotos.ipa"
+          ls -la "$GITHUB_WORKSPACE/SaveToPhotos.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SaveToPhotos-ipa-${{ matrix.os }}
+          path: SaveToPhotos.ipa
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SaveToPhotos-log-${{ matrix.os }}
+          path: |
+            test.log
+            build.log
+          if-no-files-found: ignore

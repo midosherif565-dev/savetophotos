@@ -1,0 +1,205 @@
+name: SaveToPhotos Linux manifest
+
+# Two jobs on purpose:
+#   manifest - runs unattended, needs no Apple account, and proves Package.swift
+#              and xtool.yml are well formed.
+#   ipa      - builds the IPA with xtool on Linux. It CANNOT run unattended:
+#              `xtool setup` needs an interactive Apple ID login and Xcode.xip
+#              from Apple's authenticated download page. It is gated on a repo
+#              variable so it never pretends to have run.
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # The macOS workflow is the only one that can actually compile. If it goes
+      # missing from a pushed tree, GitHub silently runs nothing, so this job -
+      # which we know runs - fails loudly instead.
+      - name: The macOS workflow is present and intact
+        run: |
+          set -euo pipefail
+          ls -l .github/workflows/
+          python3 - <<'PY'
+          import glob, yaml
+
+          mac = '.github/workflows/savetophotos.yml'
+          assert glob.glob(mac), mac + ' is missing from this tree'
+
+          data = yaml.safe_load(open(mac, encoding='utf-8'))
+          assert data.get('name') == 'SaveToPhotos macOS IPA', 'name is ' + str(data.get('name'))
+
+          trigger = data.get('on') or data.get(True)
+          assert 'push' in trigger, 'no push trigger'
+          assert 'main' in (trigger['push'].get('branches') or []), 'push branches ' + str(trigger['push'].get('branches'))
+
+          build = (data.get('jobs') or {}).get('build')
+          assert build, 'no build job'
+          # Built from parts on purpose: a literal double-brace expression inside
+          # a run block is substituted by Actions before the shell sees it, and in
+          # this job there is no matrix, so it arrives empty and the check fails.
+          expected_runs_on = '$' + '{{ matrix.os }}'
+          assert build.get('runs-on') == expected_runs_on, 'runs-on is ' + str(build.get('runs-on'))
+          legs = ((build.get('strategy') or {}).get('matrix') or {}).get('os') or []
+          assert any(str(leg).startswith('macos-') for leg in legs), 'no macos leg in ' + str(legs)
+          print('macOS workflow ok:', data['name'], 'legs:', legs)
+
+          # No workflow may depend on a job that lives in another file: `needs`
+          # only resolves inside its own workflow.
+          for path in glob.glob('.github/workflows/*.yml'):
+              other = yaml.safe_load(open(path, encoding='utf-8'))
+              jobs = other.get('jobs') or {}
+              for name, job in jobs.items():
+                  for need in (job.get('needs') or []):
+                      assert need in jobs, '%s: job %s needs %s, which is not in that file' % (path, name, need)
+          print('workflow cross-references ok')
+          PY
+
+      - name: Swift toolchain
+        run: |
+          set -euo pipefail
+          swift --version || true
+          if ! command -v swift >/dev/null; then
+            echo "::error::no Swift toolchain on this runner"
+            exit 1
+          fi
+
+      - name: Python.xcframework (a binaryTarget path must exist for the manifest)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/python-ios.tar.gz https://github.com/beeware/Python-Apple-support/releases/download/3.13-b20/Python-3.13-iOS-support.b20.tar.gz
+          rm -rf /tmp/python-ios && mkdir -p /tmp/python-ios
+          tar -xzf /tmp/python-ios.tar.gz -C /tmp/python-ios
+          rm -rf SaveToPhotos/Vendor/Python.xcframework
+          cp -R /tmp/python-ios/Python.xcframework SaveToPhotos/Vendor/Python.xcframework
+          test -d SaveToPhotos/Vendor/Python.xcframework
+
+      - name: Validate Package.swift
+        run: |
+          set -euo pipefail
+          swift package dump-package > /tmp/package.json
+          python3 - <<'PY'
+          import json
+          data = json.load(open('/tmp/package.json'))
+          names = [t['name'] for t in data['targets']]
+          print('targets:', names)
+          for required in ['SaveCore', 'SaveToPhotos', 'SaveToPhotosShare', 'SaveCoreTests']:
+              assert required in names, 'missing target ' + required
+          products = [p['name'] for p in data['products']]
+          print('products:', products)
+          PY
+
+      - name: Validate xtool.yml
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, plistlib, sys, yaml
+
+          manifest_path = 'xtool.yml'
+          # Paths inside xtool.yml may be written relative to the manifest or to
+          # the repo root. Resolve against both and fail when neither has the
+          # file, so the check works from any working directory and still
+          # catches a wrong path instead of passing silently.
+          roots = [os.path.dirname(os.path.abspath(manifest_path)), os.getcwd()]
+
+          def resolve(path, what):
+              for root in roots:
+                  candidate = os.path.normpath(os.path.join(root, path))
+                  if os.path.exists(candidate):
+                      return candidate
+              sys.exit('::error::%s does not exist: %s (looked in %s)'
+                       % (what, path, ', '.join(roots)))
+
+          data = yaml.safe_load(open(manifest_path, encoding='utf-8'))
+          assert data['version'] == 1, data.get('version')
+          assert data['product'] == 'SaveToPhotos', data.get('product')
+          assert data['bundleID'] == 'com.mohamed.savetophotos', data.get('bundleID')
+
+          for resource in data.get('resources', []):
+              resolve(resource, 'resource')
+
+          def check_plist(path, what):
+              with open(resolve(path, what), 'rb') as handle:
+                  plist = plistlib.load(handle)
+              for key in ('CFBundleIdentifier', 'CFBundleExecutable', 'CFBundlePackageType'):
+                  assert key in plist, '%s is missing %s' % (path, key)
+              return plist
+
+          app = check_plist(data['infoPath'], 'infoPath')
+          assert app['CFBundlePackageType'] == 'APPL', app['CFBundlePackageType']
+
+          extensions = data.get('extensions', [])
+          for extension in extensions:
+              plist = check_plist(extension['infoPath'], 'extension infoPath')
+              assert 'NSExtension' in plist, extension['infoPath'] + ' is missing NSExtension'
+              point = plist['NSExtension'].get('NSExtensionPointIdentifier')
+              assert point == 'com.apple.share-services', '%s has NSExtensionPointIdentifier %s' % (extension['infoPath'], point)
+
+          print('xtool.yml ok:', data['bundleID'], 'extensions:', [e['product'] for e in extensions])
+          PY
+
+  ipa:
+    # Set repository variable XTOOL_READY=true only on a machine where someone has
+    # run `xtool setup` with an Apple ID. Without it this job is skipped, loudly.
+    if: ${{ vars.XTOOL_READY == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Explain the prerequisite
+        run: |
+          echo "::notice::xtool needs 'xtool setup' (interactive Apple ID login) and Xcode.xip from Apple's authenticated download page before it can build."
+          echo "This job only runs when XTOOL_READY=true, because that setup cannot be done unattended and no Apple credentials belong in CI."
+
+      - name: Install xtool
+        run: |
+          set -euo pipefail
+          curl -fL "https://github.com/xtool-org/xtool/releases/latest/download/xtool-$(uname -m).AppImage" -o /tmp/xtool
+          chmod +x /tmp/xtool
+          sudo mv /tmp/xtool /usr/local/bin/xtool
+          xtool --help | head -5
+
+      - name: Python runtime
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/python-ios.tar.gz https://github.com/beeware/Python-Apple-support/releases/download/3.13-b20/Python-3.13-iOS-support.b20.tar.gz
+          rm -rf /tmp/python-ios && mkdir -p /tmp/python-ios
+          tar -xzf /tmp/python-ios.tar.gz -C /tmp/python-ios
+          rm -rf SaveToPhotos/Vendor/Python.xcframework
+          cp -R /tmp/python-ios/Python.xcframework SaveToPhotos/Vendor/Python.xcframework
+
+      - name: Downloader packages
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --target SaveToPhotos/Vendor/python-site --no-compile --upgrade \
+            --platform any --python-version 3.13 --implementation py --abi none --only-binary=:all: \
+            "yt-dlp==2026.12.12" "yt-dlp-ejs==0.9.0" "gallery-dl==1.32.23" certifi mutagen requests urllib3
+          rm -f SaveToPhotos/Vendor/python-site/PLACEHOLDER.txt
+
+      - name: Build IPA
+        run: |
+          set -euo pipefail
+          xtool dev build -c release --triple arm64-apple-ios17.0 --ipa 2>&1 | tee "$GITHUB_WORKSPACE/linux-build.log"
+          ls -la xtool/*.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SaveToPhotos-linux-ipa
+          path: xtool/*.ipa
+          if-no-files-found: error
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SaveToPhotos-linux-log
+          path: linux-build.log
+          if-no-files-found: ignore

@@ -1,0 +1,5 @@
+App-Info.plist and Share-Info.plist are checked in so the xtool manifest and the
+CI manifest job can validate real files. XcodeGen regenerates both from the
+`info.properties` blocks in project.yml on every `xcodegen generate`, and the
+generated files keep the same keys the manifest checks (CFBundlePackageType
+APPL / XPC!, NSExtension for the share extension).

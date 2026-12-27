@@ -1,0 +1,16 @@
+# xtool manifest for the same app. https://xtool.sh
+# What this file cannot express, and what the packaging step has to do instead:
+#   - postCompileScripts: the Python stdlib install and the .so -> .framework
+#     conversion happen as a post-processing step over the built .app.
+#   - LD_RUNPATH_SEARCH_PATHS: xtool embeds binaryTarget frameworks in
+#     Frameworks/ and links them; the rpath has to be verified on the IPA.
+#   - the app icon: Assets.xcassets is not a SwiftPM resource, so no iconPath.
+version: 1
+product: SaveToPhotos
+bundleID: com.mohamed.savetophotos
+infoPath: SaveToPhotos/Support/App-Info.plist
+resources:
+  - SaveToPhotos/Vendor/python-site
+extensions:
+  - product: SaveToPhotosShare
+    infoPath: SaveToPhotos/Support/Share-Info.plist
